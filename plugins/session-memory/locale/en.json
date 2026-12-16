@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session memory",
+    "description": "Manage plain-text saved notes and project Auto Memory. Choose on, readonly or off. Updates and deletion check revisions.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="434" viewBox="0 0 1000 434" role="img" aria-labelledby="title description">
+  <title id="title">Rewind one edit and keep the fix</title>
+  <desc id="description">An illustration of a checkpoint. Preview undo for theme.css, then confirm. The button goes back from pink to blue. The cart.js fix to multiply price and quantity stays in place.</desc>
+  <style>
+    text{font-family:Consolas,"Liberation Mono",monospace;fill:#edf3ff;font-size:30px}
+    .name{font:700 29px "Segoe UI",Arial,sans-serif;letter-spacing:1.6px}
+    .muted{fill:#abbad1}.mint{fill:#78f3ce}.pink{fill:#fe9cca}
+    .small{font-size:23px}.status{font-size:24px;font-weight:bold}
+    .result{opacity:1}.start,.preview{opacity:0}
+    @media (prefers-reduced-motion:no-preference){
+      .start{animation:begin 6s both}.preview{animation:preview 6s both}
+      .result{animation:finish 6s both}
+    }
+    @keyframes begin{0%,28%{opacity:1}32%,100%{opacity:0}}
+    @keyframes preview{0%,30%{opacity:0}34%,60%{opacity:1}64%,100%{opacity:0}}
+    @keyframes finish{0%,62%{opacity:0}66%,100%{opacity:1}}
+  </style>
+  <rect width="1000" height="434" rx="22" fill="#101929"/>
+  <path d="M66 32 36 52 66 72ZM99 32 69 52 99 72Z" fill="#78f3ce"/>
+  <text x="120" y="62" class="name">REWIND</text>
+  <text x="960" y="60" class="small muted" text-anchor="end">DeepSeek Harness / demo</text>
+  <path d="M40 104H960M40 217H960M40 330H960" stroke="#33415b" stroke-width="2"/>
+  <text x="42" y="170" class="muted">1</text>
+  <text x="108" y="170">theme.css</text>
+  <text x="42" y="283" class="muted">2</text>
+  <text x="108" y="283">cart.js</text>
+  <text x="376" y="283">price <tspan class="mint">*</tspan> qty</text>
+  <path d="m803 271 9 9 17-20" stroke="#78f3ce" stroke-width="4" fill="none" stroke-linecap="round"/>
+  <text x="852" y="281" class="status mint">KEPT</text>
+  <g class="start">
+    <rect x="376" y="141" width="37" height="37" rx="8" fill="#ec4899"/>
+    <text x="435" y="170">#ec4899</text>
+    <text x="801" y="168" class="status pink">CHANGED</text>
+    <text x="41" y="392" class="mint">/changes</text>
+    <text x="393" y="392" class="muted">Two edits tracked</text>
+  </g>
+  <g class="preview">
+    <rect x="376" y="141" width="37" height="37" rx="8" fill="#ec4899"/>
+    <path d="M434 160H482m-12-12 12 12-12 12" stroke="#abbad1" stroke-width="3" fill="none"/>
+    <rect x="505" y="141" width="37" height="37" rx="8" fill="#2563eb" stroke="#88acff" stroke-width="2"/>
+    <text x="801" y="168" class="status" style="fill:#ffdd91">PREVIEW</text>
+    <text x="41" y="392" class="mint">/undo 1</text>
+    <text x="393" y="392" class="muted">No files changed yet</text>
+  </g>
+  <g class="result">
+    <rect x="376" y="141" width="37" height="37" rx="8" fill="#2563eb" stroke="#88acff" stroke-width="2"/>
+    <text x="435" y="170">#2563eb</text>
+    <path d="M784 161a14 14 0 1 1 4 10m-5-21v12h12" stroke="#78f3ce" stroke-width="3" fill="none" stroke-linecap="round"/>
+    <text x="833" y="168" class="status mint">RESTORED</text>
+    <text x="41" y="392" class="mint">/restore &lt;code&gt;</text>
+    <text x="393" y="392" class="muted">One file restored</text>
+  </g>
+</svg>

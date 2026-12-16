@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Session commands",
+    "description": "Preview and undo eligible native edits. Pin task constraints and review checks. /clear opens a blank conversation and keeps history.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "会话记忆",
+    "description": "管理明文笔记和项目自动记忆。可选择开启、只读或关闭。更新和删除前会校验版本。",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "deepseek-harness-workflow-kit",
+  "version": "0.2.1-preview.5",
+  "private": true,
+  "description": "Undo one file. Keep the fix. Selective undo, task continuity and verification reminders for DeepSeek Harness.",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=24" }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "会话命令",
+    "description": "预览并撤销符合条件的原生编辑，固定任务约束并检查验证结果。/clear 打开空白会话，保留原有历史。",
+    "detail": "docs/DETAIL.md"
+  }
+}
