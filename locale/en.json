@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Delete session or workspace permanently",
-    "description": "Preview permanent deletion of one conversation tree or workspace history. Local memory and source folders stay separate.",
+    "description": "Preview permanent deletion of one conversation tree, including subagent and side conversations, or workspace history. Local memory and source folders stay separate.",
     "detail": "docs/DETAIL.md"
   }
 }

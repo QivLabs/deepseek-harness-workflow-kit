@@ -11,38 +11,55 @@ const SESSION_ID = /^(?:session-[A-Za-z0-9][A-Za-z0-9._-]{0,127}|[a-f0-9]{8}(?:-
 const ATTACHMENT_ID = /^sha256:[a-f0-9]{64}$/
 const SHA_PREFIX = 'sha256:'
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+const LOG_NAME = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/
+const DELETION_ORIGINS = new Set(['subagent', 'side'])
+const TOKEN_TTL_MS = 120000
+const MAX_PENDING = 64
 
 export function apply(ctx) {
   let busy = false
-  let pending
+  const pending = new Map()
   ctx.effect(() => ctx.get('connection').fetch.register({
     path: ROUTE,
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
-      if (request.headers.get('sec-fetch-site') === 'cross-site') return json(403, { error: 'origin' })
+      if (request.headers.get('sec-fetch-site') === 'cross-site') return json(403, { error: 'forbidden' })
+      const query = new URL(request.url).searchParams
+      const token = request.headers.get('x-dsh-delete')
+      if (!token) {
+        try {
+          const plan = await prepare(ctx, query, true)
+          if (plan instanceof Response) return plan
+          for (const [key, value] of pending) {
+            if (value.expires <= Date.now()) pending.delete(key)
+          }
+          if (pending.size >= MAX_PENDING) return json(429, { error: 'busy' })
+          const issued = randomUUID()
+          pending.set(issued, { signature: plan.signature, expires: Date.now() + TOKEN_TTL_MS })
+          return json(200, {
+            token: issued, count: plan.entries.length, projects: plan.projects.length,
+            path: plan.path, title: plan.title,
+            open: plan.entries.filter(entry => ctx.get('sessions')?.get(entry.id) !== undefined).length,
+          })
+        } catch (error) {
+          ctx.logger.warn(`session-delete: preview failed: ${String(error)}`)
+          return json(500, { error: 'delete-failed' })
+        }
+      }
       if (busy) return json(409, { error: 'busy' })
       busy = true
       try {
-        const query = new URL(request.url).searchParams
-        const token = request.headers.get('x-dsh-delete')
-        const plan = await prepare(ctx, query, !token)
+        const expected = pending.get(token)
+        pending.delete(token)
+        const plan = await prepare(ctx, query, false)
         if (plan instanceof Response) return plan
-        if (!token) {
-          pending = { token: randomUUID(), signature: plan.signature, expires: Date.now() + 120000 }
-          return json(200, {
-            token: pending.token, count: plan.entries.length, projects: plan.projects.length,
-            path: plan.path, open: plan.entries.filter(e => ctx.get('sessions').get(e.id)).length,
-          })
-        }
-        const expected = pending
-        pending = undefined
-        if (!expected || expected.token !== token || expected.expires <= Date.now() || expected.signature !== plan.signature) {
+        if (!expected || expected.expires <= Date.now() || expected.signature !== plan.signature) {
           return json(409, { error: 'changed' })
         }
         return await remove(ctx, plan, query, expected.expires)
       } catch (error) {
-        ctx.logger.warn(`session-delete: ${String(error)}`)
+        ctx.logger.warn(`session-delete: delete failed: ${String(error)}`)
         return json(500, { error: 'delete-failed' })
       } finally {
         busy = false
@@ -60,184 +77,211 @@ async function prepare(ctx, query, preview = false) {
   const id = query.get('sessionId')
   const workspaceId = query.get('workspaceId')
   if (!['session', 'workspace'].includes(scope)) return json(400, { error: 'invalid' })
-  if (scope === 'session' && !SESSION_ID.test(id)) return json(400, { error: 'invalid' })
+  if (scope === 'session' && !SESSION_ID.test(id ?? '')) return json(400, { error: 'invalid' })
   const persistence = ctx.get('sessionPersistence')
   const registry = ctx.get('workspaceRegistry')
-  if (!persistence.root || basename(persistence.root) !== 'sessions') return json(503, { error: 'storage' })
-  const snapshots = await persistence.list()
-  const byId = new Map(snapshots.map(s => [s.header.id, s]))
-  if (scope === 'session' && !byId.has(id)) return json(404, { error: 'missing' })
+  if (persistence === undefined || registry === undefined) return json(503, { error: 'storage' })
+
+  let snapshots
+  try {
+    snapshots = await persistence.list()
+  } catch (error) {
+    ctx.logger.warn(`session-delete: listing sessions failed: ${String(error)}`)
+    return json(503, { error: 'storage' })
+  }
+  const sessions = ctx.get('sessions')
+  const known = new Map()
+  for (const snapshot of snapshots) {
+    const header = snapshot.header
+    known.set(String(header.id), { id: String(header.id), header, snapshot })
+  }
+  // A live session can be known before its log is materialized; the native
+  // deletion set includes those headers too.
+  if (sessions !== undefined && typeof sessions.list === 'function') {
+    for (const session of sessions.list()) {
+      const header = session.header
+      const sessionId = String(header.id)
+      if (!known.has(sessionId)) known.set(sessionId, { id: sessionId, header, snapshot: undefined })
+    }
+  }
+
+  if (scope === 'session' && !known.has(id)) return json(404, { error: 'missing' })
   const workspace = scope === 'workspace' ? registry.get(workspaceId) : undefined
   if (scope === 'workspace' && !workspace) return json(404, { error: 'missing' })
-  // Since DSH 0.4.0-alpha.1 a workspace has no `path`; its directory lives in its default environment.
   const path = workspace === undefined ? undefined : registry.environments.mainDirectory(workspace.defaultEnvironmentId)
-  const selected = new Set(scope === 'session' ? [id] : workspace.sessionIds.filter(member => byId.has(member)))
+  const title = workspace === undefined ? undefined : workspace.title
+
+  const requested = scope === 'session'
+    ? [id]
+    : workspace.sessionIds.map(String).filter(member => known.has(member))
   const children = new Map()
-  for (const { header } of snapshots) {
-    if (header.origin !== 'subagent') continue
-    const list = children.get(header.parentSession) ?? []
-    list.push(header.id)
-    children.set(header.parentSession, list)
+  for (const { header } of known.values()) {
+    if (!DELETION_ORIGINS.has(header.origin)) continue
+    if (header.parentSession === undefined) continue
+    const parent = String(header.parentSession)
+    const list = children.get(parent) ?? []
+    list.push(String(header.id))
+    children.set(parent, list)
   }
-  for (const key of selected) for (const child of children.get(key) ?? []) selected.add(child)
-  const entries = [...selected].map(key => ({ id: key, snapshot: byId.get(key) }))
-  if (preview) {
-    const sessions = ctx.get('sessions')
-    const open = entries.map(e => sessions.get(e.id)).filter(Boolean)
-    if (open.length && sessions.flush) {
-      // Include queued JSONL writes in the revision presented for confirmation.
-      for (const session of open) await sessions.flush(session)
-      return prepare(ctx, query)
+  // The native registry deletes the requested Sessions plus their subagent and
+  // side-conversation descendants. Mirror that set for the preview.
+  const selected = new Set(requested)
+  const queue = [...requested]
+  for (let index = 0; index < queue.length; index += 1) {
+    for (const child of children.get(queue[index]) ?? []) {
+      if (selected.has(child)) continue
+      selected.add(child)
+      queue.push(child)
     }
   }
+  const entries = [...selected].map(key => known.get(key)).filter(Boolean)
+  const roots = topLevelRoots(requested, known)
+
+  if (preview) {
+    const open = entries.map(entry => sessions?.get(entry.id)).filter(Boolean)
+    if (open.length > 0 && typeof sessions.flush === 'function') {
+      // Queued log writes change the revision the user confirms.
+      for (const session of open) await sessions.flush(session)
+      return prepare(ctx, query, false)
+    }
+  }
+
   const projects = workspace === undefined ? [] : [workspace]
   const signature = createHash('sha256').update(JSON.stringify([
-    scope, scope === 'session' ? id : workspaceId, path,
-    projects.map(w => [w.id, registry.environments.mainDirectory(w.defaultEnvironmentId), [...w.sessionIds].sort()]).sort(),
-    entries.map(({ id, snapshot: s }) => [
-      id, s.header.createdAt, s.revision, s.location?.kind, s.location?.path,
+    scope, scope === 'session' ? id : workspaceId, path, title, roots,
+    projects.map(w => [
+      w.id, registry.environments.mainDirectory(w.defaultEnvironmentId),
+      w.title, [...w.sessionIds].sort(),
+    ]).sort(),
+    entries.map(({ id: entryId, header, snapshot }) => [
+      entryId, header.createdAt, snapshot?.revision ?? null,
+      snapshot?.location?.kind ?? null, snapshot?.location?.path ?? null,
     ]).sort(),
   ])).digest('hex')
-  return { entries, projects, signature, path, persistence }
+  return { entries, projects, signature, path, title, roots, workspace, persistence, registry }
 }
 
-async function checkPath(home, path, tree = false) {
-  const parts = relative(home, path).split(sep)
-  if (parts[0] === '..' || !parts[0] || isAbsolute(parts[0])) throw new Error('Outside DSH home')
-  let current = home
-  for (const part of parts) {
-    current = join(current, part)
-    let info
-    try {
-      info = await lstat(current)
-    } catch (error) {
-      if (error.code === 'ENOENT') return false
-      throw error
+function topLevelRoots(requested, known) {
+  const set = new Set(requested)
+  return requested.filter(id => {
+    const header = known.get(id)?.header
+    if (!DELETION_ORIGINS.has(header?.origin)) return true
+    let parent = header.parentSession
+    while (parent !== undefined) {
+      const parentId = String(parent)
+      if (set.has(parentId)) return false
+      parent = known.get(parentId)?.header.parentSession
     }
-    if (info.isSymbolicLink()) throw new Error(`Linked DSH path: symbolic link ${current}`)
-    const resolved = await realpath(current)
-    if (!samePath(resolved, current)) throw new Error(`Linked DSH path: ${current} resolves to ${resolved}`)
-  }
-  if (tree && (await lstat(path)).isDirectory()) {
-    for (const child of await readdir(path, { withFileTypes: true })) {
-      if (child.isSymbolicLink()) throw new Error('Linked DSH data')
-      if (child.isDirectory()) await checkPath(home, join(path, child.name), true)
-    }
-  }
-  return true
-}
-
-async function validateLog(home, snapshot, id) {
-  if (!SESSION_ID.test(id) || id.endsWith('.') || snapshot.header.id !== id) throw new Error('Invalid session id')
-  if (!snapshot.location) return
-  const { kind, path } = snapshot.location
-  const directory = dirname(path)
-  if (kind !== 'jsonl' || basename(directory) !== id || !samePath(dirname(dirname(directory)), join(home, 'sessions')) ||
-      !/^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/.test(basename(path)) || !await checkPath(home, path)) {
-    throw new Error('Unexpected session storage')
-  }
-  await checkPath(home, directory, true)
+    return true
+  })
 }
 
 async function remove(ctx, plan, query, expires) {
-  const { entries, persistence } = plan
-  const home = dirname(persistence.root)
-  if (entries.length && (typeof persistence.acquireLease !== 'function' ||
-      entries.some(e => !e.snapshot.location || e.snapshot.revision == null))) {
-    return json(409, { error: 'changed' })
-  }
-  for (const entry of entries) await validateLog(home, entry.snapshot, entry.id)
   if (Date.now() >= expires) return json(409, { error: 'changed' })
-  const stillOpen = await closeOpenSessions(ctx, entries)
-  if (stillOpen.length) return json(409, { error: 'session-open', open: stillOpen })
+  let current = await prepare(ctx, query, false)
+  if (current instanceof Response || current.signature !== plan.signature) return json(409, { error: 'changed' })
 
-  // Cancellation can flush new events. Hold the same writer leases as DSH
-  // across the final comparison and removal, including for every descendant.
-  const leases = []
-  try {
-    for (const { id, snapshot } of entries) {
-      try {
-        await validateLog(home, snapshot, id)
-        leases.push(await persistence.acquireLease(id, undefined, dirname(snapshot.location.path)))
-      } catch {
-        return json(409, { error: 'changed' })
-      }
-    }
-    return await removeLocked(ctx, plan, query, expires)
-  } finally {
-    for (const lease of leases.reverse()) {
-      try { await lease.release() } catch (error) {
-        ctx.logger.warn(`session-delete: releasing write lease failed: ${String(error)}`)
-      }
+  // deleteSession cancels active turns, but an idle live Agent still owns its
+  // session writer. Release the selected live lifecycles before taking the
+  // official deletion path; no log is removed until DSH accepts the deletion.
+  const stillOpen = await releaseLiveSessions(ctx, current.entries)
+  if (stillOpen.length > 0) return json(409, { error: 'session-open', open: stillOpen })
+
+  current = await prepare(ctx, query, false)
+  if (current instanceof Response || current.signature !== plan.signature) return json(409, { error: 'changed' })
+  const { entries, persistence, registry, workspace } = current
+  const home = findHome(entries)
+  const targets = []
+  if (home !== undefined) {
+    for (const entry of entries) {
+      const directory = sessionDirectory(home, entry)
+      if (directory !== undefined) targets.push({ entry, directory })
     }
   }
-}
 
-async function removeLocked(ctx, { entries, persistence, signature }, query, expires) {
-  const home = dirname(persistence.root)
-  const live = ctx.get('sessions')
-  const targets = entries.map(entry => ({ entry, directory: dirname(entry.snapshot.location.path) }))
-  const removed = []
-  const skipped = []
   const warnings = []
-  const attachments = join(home, 'attachments', 'v1')
-  const refs = await checkPath(home, attachments) ? await collectReferences(targets, warnings) : new Map()
-  const current = await prepare(ctx, query)
-  if (Date.now() >= expires || current instanceof Response || current.signature !== signature || entries.some(e => live.get(e.id))) {
-    return json(409, { error: 'changed' })
-  }
-  const { projects } = current
-  for (const { entry, directory } of targets.reverse()) {
+  let refs = new Map()
+  let canCleanAttachments = home !== undefined
+  if (canCleanAttachments) {
+    const attachments = join(home, 'attachments', 'v1')
     try {
-      await validateLog(home, entry.snapshot, entry.id)
-      if (live.get(entry.id)) throw new Error('Reopened')
-      await rm(directory, { recursive: true, maxRetries: 4, retryDelay: 100 })
-      removed.push(entry.id)
+      if (await checkPath(home, attachments)) refs = await collectReferences(targets, warnings)
     } catch {
-      skipped.push(entry.id)
+      warnings.push('attachments-unknown')
+      canCleanAttachments = false
     }
   }
-  warnings.push(...await cleanup(ctx, home, removed))
-  await pruneBuckets(targets, removed)
+
+  // DSH owns the session logs, writer locks, registry references, archive/pin
+  // state and deletion notifications.
+  for (const root of current.roots) {
+    try {
+      await registry.deleteSession(root)
+    } catch (error) {
+      ctx.logger.warn(`session-delete: deleting '${root}' failed: ${String(error)}`)
+      warnings.push(warningFor(error))
+    }
+  }
+
+  let remaining
   try {
-    const remaining = await persistence.list()
-    await cleanupAttachments(home, attachments, refs, new Set(removed), remaining, warnings)
-    if (!skipped.length && projects.length > 0) {
-      const registry = ctx.get('workspaceRegistry')
-      for (const project of projects) {
-        if (project.sessionIds.some(id => !removed.includes(id))) {
-          warnings.push('workspace-changed')
-        } else {
-          try {
-            await registry.delete(project.id)
-          } catch {
-            warnings.push('workspace-delete')
-          }
+    remaining = await persistence.list()
+  } catch (error) {
+    ctx.logger.warn(`session-delete: verifying deletion failed: ${String(error)}`)
+    return json(500, { error: 'delete-failed' })
+  }
+  const remainingIds = new Set(remaining.map(snapshot => String(snapshot.header.id)))
+  const live = ctx.get('sessions')
+  if (live !== undefined && typeof live.list === 'function') {
+    for (const session of live.list()) remainingIds.add(String(session.header.id))
+  }
+  const deleted = entries.filter(entry => !remainingIds.has(entry.id)).map(entry => entry.id)
+  const skipped = entries.filter(entry => remainingIds.has(entry.id)).map(entry => entry.id)
+
+  try {
+    if (workspace !== undefined) {
+      if (skipped.length > 0) {
+        warnings.push('workspace-changed')
+      } else {
+        try {
+          await registry.delete(workspace.id)
+        } catch {
+          warnings.push('workspace-delete')
         }
       }
     }
-  } catch {
-    warnings.push('cleanup-incomplete')
+  } finally {
+    warnings.push(...await cleanup(ctx, home, deleted))
   }
-  return json(200, { deleted: removed, skipped, warnings })
+
+  if (refs.size > 0 && canCleanAttachments) {
+    try {
+      // Flush other open conversations before checking whether they still
+      // reference an attachment the deleted set used.
+      await persistence.flush()
+      const listed = await persistence.list()
+      await cleanupAttachments(home, join(home, 'attachments', 'v1'), refs, new Set(deleted), listed, warnings)
+    } catch (error) {
+      ctx.logger.warn(`session-delete: attachment cleanup failed: ${String(error)}`)
+      warnings.push('attachments-unknown')
+    }
+  }
+  if (home !== undefined) await pruneBuckets(targets, new Set(deleted))
+  return json(200, { deleted, skipped, warnings: [...new Set(warnings)] })
 }
 
-async function closeOpenSessions(ctx, entries) {
+async function releaseLiveSessions(ctx, entries) {
   const live = ctx.get('sessions')
   if (live === undefined) return []
-  const agents = ctx.get('agents')
   const open = entries.filter(entry => live.get(entry.id) !== undefined)
   if (open.length === 0) return []
 
-  const unavailable = open.filter(e => !agents?.get(e.id))
-  if (unavailable.length) return unavailable.map(e => e.id)
+  const agents = ctx.get('agents')
+  const unavailable = open.filter(entry => agents?.get(entry.id) === undefined)
+  if (unavailable.length > 0) return unavailable.map(entry => entry.id)
   const subagents = ctx.get('subagents')
-  if (subagents !== undefined && typeof subagents.drainDescendants === 'function' && agents !== undefined) {
-    const roots = []
-    for (const entry of open) {
-      const agent = agents.get(entry.id)
-      if (agent !== undefined) roots.push(agent)
-    }
+  if (subagents !== undefined && typeof subagents.drainDescendants === 'function') {
+    const roots = open.map(entry => agents.get(entry.id)).filter(Boolean)
     if (roots.length > 0) {
       try {
         await subagents.drainDescendants(roots)
@@ -250,7 +294,7 @@ async function closeOpenSessions(ctx, entries) {
   for (let index = open.length - 1; index >= 0; index -= 1) {
     const entry = open[index]
     if (live.get(entry.id) === undefined) continue
-    const agent = agents?.get(entry.id)
+    const agent = agents.get(entry.id)
     if (agent === undefined) continue
     try {
       agent.cancel({ kind: 'disposed' })
@@ -269,6 +313,10 @@ async function closeOpenSessions(ctx, entries) {
 }
 
 async function disposeLifecycleEffect(ctx, id) {
+  // DSH 0.4.0-rc.1 exposes AgentHandle.dispose only to the consumer that
+  // created the Agent, and deleteSession cancels turns without releasing an
+  // idle Agent's writer. The lifecycle effect is the only release bridge until
+  // DSH offers a public close/dispose operation for a live Session.
   const registry = ctx.registry ?? ctx.get('registry')
   if (registry === undefined || typeof registry.values !== 'function') return false
   const label = `agentLoop.lifecycle(${id})`
@@ -303,38 +351,84 @@ async function disposeLifecycleEffect(ctx, id) {
   return false
 }
 
-async function cleanup(ctx, home, removed) {
-  const warnings = []
-  const registry = ctx.get('workspaceRegistry')
-  if (registry !== undefined) {
-    for (const workspace of registry.list()) {
-      for (const id of removed) {
-        try {
-          await workspace.detachSession(id)
-        } catch {
-          warnings.push(`detach:${id}`)
-        }
-      }
+function warningFor(error) {
+  switch (error?.name) {
+    case 'WorkspaceSessionReleaseTimeoutError':
+    case 'SessionAlreadyOwnedError':
+      return 'session-busy'
+    case 'WorkspaceSessionDeleteUnsupportedError':
+      return 'unsupported'
+    case 'WorkspaceSessionDeleteOriginError':
+      return 'origin'
+    default:
+      return 'delete-failed'
+  }
+}
+
+function findHome(entries) {
+  for (const entry of entries) {
+    const location = entry.snapshot?.location
+    if (location === undefined || location.kind !== 'jsonl' || typeof location.path !== 'string') continue
+    if (!isAbsolute(location.path)) continue
+    const directory = dirname(location.path)
+    if (basename(directory) !== entry.id || !LOG_NAME.test(basename(location.path))) continue
+    const sessionsRoot = dirname(dirname(directory))
+    if (basename(sessionsRoot) !== 'sessions') continue
+    const home = dirname(sessionsRoot)
+    if (isAbsolute(home)) return home
+  }
+  return undefined
+}
+
+function sessionDirectory(home, entry) {
+  const location = entry.snapshot?.location
+  if (location === undefined || location.kind !== 'jsonl' || typeof location.path !== 'string') return undefined
+  const directory = dirname(location.path)
+  if (basename(directory) !== entry.id || !LOG_NAME.test(basename(location.path))) return undefined
+  if (!samePath(dirname(dirname(directory)), join(home, 'sessions'))) return undefined
+  return directory
+}
+
+async function checkPath(home, path, tree = false) {
+  const parts = relative(home, path).split(sep)
+  if (parts[0] === '..' || !parts[0] || isAbsolute(parts[0])) throw new Error('Outside DSH home')
+  let current = home
+  for (const part of parts) {
+    current = join(current, part)
+    let info
+    try {
+      info = await lstat(current)
+    } catch (error) {
+      if (error.code === 'ENOENT') return false
+      throw error
     }
-    for (const id of removed) {
-      try {
-        await registry.unarchiveSession(id)
-        await registry.unpinSession(id)
-      } catch {
-        warnings.push(`state:${id}`)
-      }
+    if (info.isSymbolicLink()) throw new Error(`Linked DSH path: symbolic link ${current}`)
+    const resolved = await realpath(current)
+    if (!samePath(resolved, current)) throw new Error(`Linked DSH path: ${current} resolves to ${resolved}`)
+  }
+  if (tree && (await lstat(path)).isDirectory()) {
+    for (const child of await readdir(path, { withFileTypes: true })) {
+      if (child.isSymbolicLink()) throw new Error('Linked DSH data')
+      if (child.isDirectory()) await checkPath(home, join(path, child.name), true)
     }
   }
+  return true
+}
+
+async function cleanup(ctx, home, removed) {
+  const warnings = []
+  const table = ctx.get('sessionProjectionCache')?.table
   for (const id of removed) {
     try {
-      const cache = join(home, 'storages', 'session_projcache', 'sessions', id + '.json')
-      const table = ctx.get('sessionProjectionCache')?.table
-      const exists = await checkPath(home, cache)
-      if (table) await table.delete(id)
-      else if (exists) await rm(cache)
+      if (table !== undefined && typeof table.delete === 'function') await table.delete(id)
+      else if (home !== undefined) {
+        const cache = join(home, 'storages', 'session_projcache', 'sessions', id + '.json')
+        if (await checkPath(home, cache)) await rm(cache)
+      }
     } catch {
       warnings.push('cache:' + id)
     }
+    if (home === undefined) continue
     try {
       const artifacts = join(home, 'artifacts', id)
       if (await checkPath(home, artifacts, true)) await rm(artifacts, { recursive: true })
@@ -346,10 +440,9 @@ async function cleanup(ctx, home, removed) {
 }
 
 async function pruneBuckets(targets, removed) {
-  const done = new Set(removed)
   const buckets = new Set()
   for (const { entry, directory } of targets) {
-    if (done.has(entry.id)) buckets.add(dirname(directory))
+    if (removed.has(entry.id)) buckets.add(dirname(directory))
   }
   for (const bucket of buckets) {
     try {
@@ -444,7 +537,7 @@ async function referencedElsewhere(ids, snapshots, removed) {
 async function collectReferences(targets, warnings) {
   const refs = new Map()
   for (const { entry } of targets) {
-    const location = entry.snapshot.location
+    const location = entry.snapshot?.location
     if (location === undefined || location.kind !== 'jsonl') continue
     const scan = await readLog(location.path)
     if (scan === undefined || scan.incomplete) {

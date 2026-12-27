@@ -1,9 +1,9 @@
 {
   "name": "@local/session-delete",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "Preview permanent deletion of one conversation tree or workspace history. Local memory and source folders stay separate.",
+  "description": "Preview permanent deletion of one conversation tree, including subagent and side conversations, or workspace history. Local memory and source folders stay separate.",
   "license": "MIT",
   "exports": {
     ".": "./index.js",
@@ -37,5 +37,8 @@
   },
   "engines": {
     "dsh": "^0.4.0-rc.1"
+  },
+  "scripts": {
+    "test": "node --test tests/host.test.js tests/client.test.js"
   }
 }

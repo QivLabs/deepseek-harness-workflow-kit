@@ -7,9 +7,9 @@ window.__ModuleLoader__.load({
     const dictionaries = {
       en: {
         session: 'Delete conversation permanently',
-        workspace: 'Delete workspace permanently',
+        workspace: 'Delete workspace and conversations permanently',
         details: 'Conversations (including subagents and archived): {count}. Open: {open}. Workspaces: {projects}.',
-        confirmSession: 'Only this conversation and its subagent conversations will be permanently deleted, including their logs and unused attachments. Other conversations, workspaces, session memory and source folders stay untouched. This cannot be undone.',
+        confirmSession: 'Only this conversation and its subagent and side conversations will be permanently deleted, including their logs and unused attachments. Other conversations, workspaces, session memory and source folders stay untouched. This cannot be undone.',
         confirmWorkspace: 'Only this workspace and the conversations it owns will be permanently deleted, including their logs and unused attachments. Other workspaces, ungrouped conversations, session memory and source folders stay untouched. This cannot be undone.',
         deleted: 'Deleted conversations: {count}.',
         partial: 'Skipped: {skipped}. Cleanup warnings: {warnings}.',
@@ -17,13 +17,18 @@ window.__ModuleLoader__.load({
         changed: 'History changed or confirmation expired. Open the menu again.',
         missing: 'The item no longer exists. Refreshing history.',
         failed: 'Could not verify deletion. Check the history before retrying.',
+        busy: 'Another deletion is already in progress. Try again when it finishes.',
+        invalid: 'This item cannot be deleted.',
+        origin: 'Open the parent conversation to delete this subagent conversation.',
+        unsupported: 'This DSH version cannot delete stored sessions.',
+        storage: 'Session storage is unavailable or could not be verified.',
         refresh: 'Reload DSH to refresh the list.',
       },
       zh: {
         session: '永久删除会话',
-        workspace: '永久删除工作区',
+        workspace: '永久删除工作区及其会话',
         details: '会话总数（包括子代理和归档）: {count}。打开: {open}。工作区: {projects}。',
-        confirmSession: '仅永久删除此会话及其子代理会话，包括日志和未共享附件。其他会话、工作区、会话记忆和源代码目录保持不变。此操作不可撤销。',
+        confirmSession: '仅永久删除此会话及其子代理和侧边会话，包括日志和未共享附件。其他会话、工作区、会话记忆和源代码目录保持不变。此操作不可撤销。',
         confirmWorkspace: '仅永久删除此工作区及其拥有的会话，包括日志和未共享附件。其他工作区、未分组会话、会话记忆和源代码目录保持不变。此操作不可撤销。',
         deleted: '已删除会话: {count}。',
         partial: '跳过: {skipped}。清理警告: {warnings}。',
@@ -31,6 +36,11 @@ window.__ModuleLoader__.load({
         changed: '历史记录已更改或确认已过期。请重新打开菜单。',
         missing: '目标已不存在。正在刷新。',
         failed: '无法确认删除结果。请先检查历史记录。',
+        busy: '另一个删除操作正在进行。请在完成后重试。',
+        invalid: '无法删除该项目。',
+        origin: '请在父会话中删除此子代理会话。',
+        unsupported: '当前 DSH 版本无法删除已存储的会话。',
+        storage: '会话存储不可用或无法验证。',
         refresh: '请重新加载 DSH 以刷新列表。',
       },
     }
@@ -55,41 +65,6 @@ window.__ModuleLoader__.load({
 
     const format = (text, values) => text.replace(/\{(\w+)\}/g, (_, key) => String(values[key]))
 
-    function disableBuiltInWorkspaceDelete(ctx) {
-      const registry = ctx.registry ?? ctx.get('registry')
-      if (registry === undefined || typeof registry.values !== 'function') return false
-      const label = 'workspace: delete menu action'
-      const effectSymbol = Symbol.for('cordis.effect')
-      for (const runtime of registry.values()) {
-        if (runtime === undefined || runtime.fibers === undefined) continue
-        for (const fiber of runtime.fibers) {
-          if (typeof fiber.getEffects !== 'function') continue
-          let metas
-          try {
-            metas = fiber.getEffects()
-          } catch {
-            continue
-          }
-          if (!metas.some(meta => meta.label === label)) continue
-          const disposers = [...fiber._disposables]
-          for (let index = disposers.length - 1; index >= 0; index -= 1) {
-            const disposer = disposers[index]
-            const meta = disposer[effectSymbol]
-            if (meta === undefined || meta.label !== label) continue
-            try {
-              const result = disposer()
-              if (result && typeof result.then === 'function') result.catch(() => {})
-              return true
-            } catch {
-              return false
-            }
-          }
-          return false
-        }
-      }
-      return false
-    }
-
     async function remove(ctx, t, scope, target) {
       const params = new URLSearchParams({ scope })
       if (scope === 'workspace') params.set('workspaceId', target.workspaceId)
@@ -107,7 +82,7 @@ window.__ModuleLoader__.load({
       try {
         const preview = await send()
         if (!preview.token) throw new Error('failed')
-        const title = scope === 'session' ? target.displayTitle : preview.path
+        const title = target.displayTitle || preview.title || (scope === 'session' ? target.sessionId : preview.path)
         const confirm = t(scope === 'session' ? 'confirmSession' : 'confirmWorkspace')
         const lines = [t(scope), title, format(t('details'), preview), confirm]
         if (!window.confirm(lines.filter(Boolean).join('\n\n'))) return
@@ -121,7 +96,10 @@ window.__ModuleLoader__.load({
           notify(message, true)
         }
       } catch (error) {
-        const key = { 'session-open': 'open', changed: 'changed', missing: 'missing' }[error.message]
+        const key = {
+          'session-open': 'open', changed: 'changed', missing: 'missing',
+          busy: 'busy', invalid: 'invalid', origin: 'origin', unsupported: 'unsupported', storage: 'storage',
+        }[error.message]
         notify(t(key ?? 'failed'))
       }
       try {
@@ -136,9 +114,6 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, dictionaries), 'session-delete: dictionaries')
         const t = ctx.locale.bind(NS)
-        ctx.effect(() => {
-          disableBuiltInWorkspaceDelete(ctx)
-        }, 'session-delete: replace built-in workspace delete')
         ctx.effect(() => ctx.slots.inject('contextMenu.icon', () => ctx.slots.register({
           name: 'contextMenu.icon',
           key: 'session-delete.trash',
@@ -147,7 +122,7 @@ window.__ModuleLoader__.load({
           ctx.effect(() => ctx.contextMenus.register({
             id: 'session-delete.' + target,
             target,
-            order: target === 'session' ? 700 : 250,
+            order: target === 'session' ? 700 : 350,
             resolve: item => {
               const session = target === 'session'
               const permission = session ? 'workspace/archiveSession' : 'workspace/delete'
@@ -155,7 +130,7 @@ window.__ModuleLoader__.load({
               if (!ctx.remoteAccess.source(target, id, permission).getSnapshot()) return []
               const scope = session ? 'session' : 'workspace'
               return [{
-                id: 'delete',
+                id: 'deletePermanently',
                 label: t(scope),
                 icon: { key: 'session-delete.trash' },
                 danger: true,
