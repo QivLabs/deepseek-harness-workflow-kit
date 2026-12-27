@@ -1,6 +1,6 @@
 # Delete a conversation or workspace permanently
 
-Session Delete 1.1.2 is optional. Its local JSONL integration was exercised with DSH Desktop 0.3.0-rc.3 on Windows. Recovery preserves its opt-in state.
+Session Delete 1.1.2 is optional. Its local JSONL integration was exercised with DSH Desktop 0.4.0-rc.1 on Windows. Recovery preserves its opt-in state.
 
 Open the sidebar menu on a conversation or workspace. Each menu has one delete action. In the workspace menu, that action replaces DSH's built-in `Delete workspace` entry, which only unregisters the workspace and leaves its logs behind. Reload DSH after disabling this plugin to restore the built-in entry. The preview shows how many conversations will be removed and how many of those are open. Cancel to leave the data untouched. Confirmation expires after two minutes. If selected history changes, open the menu again.
 

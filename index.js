@@ -69,7 +69,8 @@ async function prepare(ctx, query, preview = false) {
   if (scope === 'session' && !byId.has(id)) return json(404, { error: 'missing' })
   const workspace = scope === 'workspace' ? registry.get(workspaceId) : undefined
   if (scope === 'workspace' && !workspace) return json(404, { error: 'missing' })
-  const path = workspace?.path
+  // Since DSH 0.4.0-alpha.1 a workspace has no `path`; its directory lives in its default environment.
+  const path = workspace === undefined ? undefined : registry.environments.mainDirectory(workspace.defaultEnvironmentId)
   const selected = new Set(scope === 'session' ? [id] : workspace.sessionIds.filter(member => byId.has(member)))
   const children = new Map()
   for (const { header } of snapshots) {
@@ -92,7 +93,7 @@ async function prepare(ctx, query, preview = false) {
   const projects = workspace === undefined ? [] : [workspace]
   const signature = createHash('sha256').update(JSON.stringify([
     scope, scope === 'session' ? id : workspaceId, path,
-    projects.map(w => [w.id, w.path, [...w.sessionIds].sort()]).sort(),
+    projects.map(w => [w.id, registry.environments.mainDirectory(w.defaultEnvironmentId), [...w.sessionIds].sort()]).sort(),
     entries.map(({ id, snapshot: s }) => [
       id, s.header.createdAt, s.revision, s.location?.kind, s.location?.path,
     ]).sort(),
